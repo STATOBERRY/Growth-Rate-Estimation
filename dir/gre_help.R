@@ -9,7 +9,7 @@ GRE_HELP <- list(
   analyses = list(
     title = "Analyses to run",
     what  = "Choose which analyses Run Analysis calculates. Each one fills its own tab.",
-    read  = c("Growth rates also gives the group comparison when you select a group column.",
+    read  = c("When you select a group column, every analysis is run separately for each group.",
               "Area-Yield decomposition needs columns for area and production.",
               "Changing a tick, a column or the file asks for a new Run.")),
 
@@ -55,11 +55,11 @@ GRE_HELP <- list(
               "It needs columns for area and production, and is ticked under Analyses to run.")),
 
   groups = list(
-    title = "Group and combined growth",
-    what  = "Growth estimates for each group, such as a district, and for all the groups combined.",
-    read  = c("Appears when you select a group column and tick Growth rates.",
-              "Sum only additive series such as area and production across groups.",
-              "Combined yield is total production divided by total area.",
+    title = "Group comparison",
+    what  = "The main results for each group, such as a state or district, side by side.",
+    read  = c("Appears when you select a group column. Every analysis you tick is run separately for each group.",
+              "A total row in the file, such as All States, is used as it stands and is never added to the other groups. Without one, additive series such as area and production are also summed into a combined series.",
+              "Yield and other ratios are analysed within each group. Combined yield is total production divided by total area.",
               "These are descriptive comparisons, not formal tests of differences between groups.")),
 
   quality = list(
@@ -71,7 +71,7 @@ GRE_HELP <- list(
   interpretation = list(
     title = "Interpretation",
     what  = "A plain-language summary of every analysis that was run, written from your results.",
-    read  = c("It does not yet cover the Group Comparison tab.",
+    read  = c("With a group column, it summarises all the groups. Choose one group to read its full interpretation.",
               "Have it checked by someone who knows the data before you use it in a publication.")),
 
   report = list(

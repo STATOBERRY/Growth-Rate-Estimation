@@ -321,6 +321,14 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
     df
   })
 
+  # The uploaded table with its year column as numbers (2001-02 is read as 2001).
+  gre_data <- reactive({
+    df <- gre_raw()
+    year <- input$gre_year %||% ""
+    if (!is.null(df) && year %in% names(df)) df[[year]] <- gre_as_years(df[[year]])
+    df
+  })
+
   # Series candidates: numeric columns, plus text columns that are mostly numbers
   # (so the data checks can flag numbers saved as text instead of hiding them).
   series_cols <- function(df) names(df)[vapply(df, function(x) {
@@ -348,8 +356,11 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
     )
   })
   output$gre_series_ui <- renderUI({
-    df <- gre_raw(); if (is.null(df)) return(NULL)
+    df <- gre_data(); if (is.null(df)) return(NULL)
     nc <- setdiff(series_cols(df), c(input$gre_year, input$gre_group))
+    # A second copy of the years (Year and YearStart) is not a series.
+    year <- df[[input$gre_year %||% ""]]
+    if (is.numeric(year)) nc <- nc[!vapply(df[nc], function(x) identical(as.numeric(gre_as_years(x)), as.numeric(year)), logical(1))]
     selected <- intersect(isolate(input$gre_series), nc)
     if (!length(selected) && is.null(input$rcbd_file1) && identical(input$demo_data_select, "dataset2.csv"))
       selected <- intersect(c("Area", "Production"), nc)
@@ -367,7 +378,7 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
     )
   })
   output$gre_group_ui <- renderUI({
-    df <- gre_raw(); if (is.null(df)) return(NULL)
+    df <- gre_data(); if (is.null(df)) return(NULL)
     group_cols <- setdiff(names(df), input$gre_year %||% "")
     previous <- isolate(input$gre_group) %||% ""
     detected <- gre_detect_group(df, input$gre_year %||% "")
@@ -391,7 +402,7 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
   observeEvent(input$gre_group_help, {
     showModal(modalDialog(
       title = "How grouping works",
-      tags$p("Leave Group column blank if your file has one row per year. If it has one row per group in each year, select the column containing the group names or IDs."),
+      tags$p("Leave Group column blank if your file has one row per year. If it has one row per group in each year, select the column containing the group names or IDs. Every analysis is then run separately for each group."),
       tags$table(class = "table table-bordered table-condensed",
         tags$caption("Model dataset with one row per group per year"),
         tags$thead(tags$tr(
@@ -408,8 +419,11 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
       ),
       tags$p("Select ", tags$strong("Year"), " as the year column, ", tags$strong("Group"),
              " as the group column, and ", tags$strong("Count"), " as the series. ",
-             "The combined counts are 80 for 2023 and 100 for 2024."),
-      tags$p("Add counts or amounts that represent distinct groups. For rates, percentages, or averages, supply an annual series calculated from the underlying totals or with the appropriate weights."),
+             "Groups A and B each get their own growth rates, trend, instability and decomposition."),
+      tags$p("If the file has a row for the total, such as All States, that row is used as the combined series and is not added to the others. ",
+             "If it has none, counts and amounts are also summed over the groups in each year. ",
+             "Rates, percentages and averages are analysed within each group and are never summed. ",
+             "Combined yield is total production divided by total area."),
       easyClose = TRUE, footer = modalButton("Close")
     ))
   })
@@ -472,7 +486,7 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
 
   ## -- data checks (shown with greyskull::raisins_check_boxes) ---------------
   gre_checks <- reactive({
-    df <- gre_raw()
+    df <- gre_data()
     gre_data_checks(df, input$gre_year, input$gre_series %||% character(0),
                     group_col = input$gre_group %||% "")
   })
@@ -497,7 +511,7 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
       div(class = "gre-summary",
           tags$span(tags$b("Data:"), sprintf("%d rows, %d columns", nrow(df), ncol(df))),
           tags$span(tags$b("Year:"), if (nzchar(year)) year else none),
-          tags$span(tags$b("Group:"), if (nzchar(group)) group else tags$em("no grouping")),
+          tags$span(tags$b("Group:"), if (nzchar(group)) gre_group_note(df, year, group, series) else tags$em("no grouping")),
           tags$span(tags$b(sprintf("Series (%d):", length(series))),
                     if (length(series)) paste(series, collapse = ", ") else none)),
       if (length(next_steps))
@@ -556,98 +570,68 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
   output$submitClicked <- reactive(gre_submitted())
   outputOptions(output, "submitClicked", suspendWhenHidden = FALSE)
 
-  data_filt <- reactive({
-    df <- gre_raw()
-    req(df)
-    gre_prepare_data(df, input$gre_year, gre_checks()$valid, input$gre_group %||% "")
-  })
-
   ## -- core computation on Run -----------------------------------------------
   # Recomputes live when alpha changes after a Run, like RBD's options well.
+  # Grouped data: every table holds all the groups, and $groups keeps each one.
   res <- reactive({
     req(gre_submitted(), gre_run_ready())
-    df <- data_filt(); req(df)
+    df <- gre_data(); req(df)
     # Only the series that passed the data checks (skipped ones are listed there).
     yc <- input$gre_year; series <- gre_checks()$valid
     shiny::validate(need(length(series) >= 1, "Select at least one series."))
-    year <- suppressWarnings(as.numeric(df[[yc]]))
-    shiny::validate(need(sum(is.finite(year)) >= 3,
-                  "The year column needs at least 3 numeric values."))
     mods  <- input$gre_modules %||% character(0)
     alpha <- as.numeric(input$gre_alpha %||% "0.05")
-
-    growth <- trend <- mk <- instab <- NULL
-    trend_fits <- residuals <- list()
-
-    for (s in series) {
-      y <- suppressWarnings(as.numeric(df[[s]]))
-
-      if ("growth" %in% mods && any(is.finite(y))) {
-        cg <- gre_cgr(year, y, alpha)
-        growth <- rbind(growth, gre_growth_row(s, year, y, cg))
-        if (!is.null(cg$residuals)) residuals[[s]] <- cg$residuals
-      }
-      if ("trend" %in% mods) {
-        tf <- gre_trend_fit(year, y)
-        if (!is.null(tf)) {
-          if (!is.null(tf$fitted)) trend_fits[[s]] <- tf
-          trend <- rbind(trend, cbind(Series = s, tf$table,
-                                      Best = ifelse(tf$table$Model %in% tf$best, "Yes", "")))
-        }
-      }
-      if ("mk" %in% mods) {
-        m <- gre_mann_kendall(y[is.finite(y)])
-        ss <- gre_sens_slope(year, y, alpha)
-        if (!is.null(m))
-          mk <- rbind(mk, data.frame(
-            Series = s,
-            `Kendall tau` = m$tau,
-            `S` = m$S,
-            `Z` = m$Z,
-            `p-value` = m$p,
-            `Trend` = ifelse(m$p < alpha,
-                             ifelse(m$S > 0, "Increasing", "Decreasing"),
-                             "No significant trend"),
-            `Sen slope/yr` = if (!is.null(ss)) ss$slope else NA,
-            `Sen CI low`  = if (!is.null(ss)) ss$lower else NA,
-            `Sen CI high` = if (!is.null(ss)) ss$upper else NA,
-            check.names = FALSE))
-      }
-      if ("instab" %in% mods) {
-        ii <- gre_instability(year, y)
-        instab <- rbind(instab, data.frame(
-          Series = s,
-          `CV (%)`   = ii$cv,
-          `CDVI (%)` = ii$cdvi,
-          check.names = FALSE))
-      }
+    group <- input$gre_group %||% ""
+    requested <- input$gre_series %||% character()
+    if (nzchar(group) && group %in% names(df)) {
+      r <- gre_analyse_groups(df, yc, group, series, mods, alpha)
+      r$quality <- gre_group_quality(r, requested, gre_checks())
+    } else {
+      annual <- df[order(df[[yc]]), , drop = FALSE]
+      r <- gre_analyse_frame(annual, yc, series, mods, alpha)
+      r$quality <- gre_quality_summary(df, annual, yc, requested, gre_checks())
     }
-
-    ## area-yield decomposition (auto-detect Area / Production [/ Yield])
-    decomp <- NULL; decomp_msg <- NULL
-    if ("decomp" %in% mods) {
-      decomposition <- gre_decomposition(df, yc)
-      decomp <- decomposition$table
-      decomp_msg <- decomposition$message
-    }
-
     # Plain-language write-up (gre_interpretation_text below), shown on the
     # Interpretation tab and used in the Statistical Report.
-    interp <- gre_interpretation_text(list(year = year, series = series, growth = growth,
-                                           trend = trend, trend_fits = trend_fits, mk = mk,
-                                           instab = instab, decomp = decomp, alpha = alpha))
+    r$interp <- gre_interpretation_text(c(r, list(year = r$raw[[yc]])))
+    r
+  })
 
-    group <- input$gre_group %||% ""
-    panel <- NULL
-    if ("growth" %in% mods && nzchar(group) && group %in% names(gre_raw())) {
-      panel <- gre_panel_growth(gre_raw(), df, yc, group, series, alpha)
-    }
-    quality <- gre_quality_summary(gre_raw(), df, yc, group,
-      input$gre_series %||% character(), gre_checks())
-    list(raw = df, year_col = yc, growth = growth, trend = trend,
-         trend_fits = trend_fits, mk = mk, instab = instab, residuals = residuals,
-         group_comparison = panel$table, group_data = panel$data, quality = quality,
-         decomp = decomp, decomp_msg = decomp_msg, interp = interp, alpha = alpha, series = series)
+  ## Groups: the results tables can show every group or one, and the figures
+  ## that draw a single group use the one chosen on the Plots tab.
+  gre_group_picker <- function(id, label, all = NULL) renderUI({
+    groups <- names(res()$groups)
+    if (is.null(groups)) return(NULL)
+    kept <- isolate(input[[id]])
+    selectInput(id, label, c(all, setNames(groups, groups)),
+                selected = if (length(kept) && kept %in% groups) kept else c(all, groups)[[1]])
+  })
+  output$gre_view_ui <- gre_group_picker("gre_view", "Show results for:", c("All groups" = ""))
+  outputOptions(output, "gre_view_ui", suspendWhenHidden = FALSE)
+  output$gre_plot_group_ui <- renderUI({
+    if (is.null(res()$groups)) return(NULL)
+    div(class = "well well-sm",
+        uiOutput("gre_plot_group_picker"),
+        div(class = "gre-note", style = "margin-bottom:0;",
+            "All the buttons below draw this group only. To see the groups together, use the Compare groups buttons above."))
+  })
+  output$gre_plot_group_picker <- gre_group_picker("gre_plot_group", "Group shown in the figures")
+  outputOptions(output, "gre_plot_group_ui", suspendWhenHidden = FALSE)
+  outputOptions(output, "gre_plot_group_picker", suspendWhenHidden = FALSE)
+  in_view <- function(d) {
+    view <- input$gre_view %||% ""
+    if (!is.null(d) && "Group" %in% names(d) && view %in% d$Group) d[d$Group == view, , drop = FALSE] else d
+  }
+  # What the plots draw from: the whole result, or the chosen group's own result.
+  group_result <- function(r, name)
+    c(r$groups[[name]], r[c("groups", "group_comparison", "group_data", "combined", "group_col")],
+      list(group_name = name))
+  plot_res <- reactive({
+    r <- res()
+    if (is.null(r$groups)) return(r)
+    name <- input$gre_plot_group %||% ""
+    if (!name %in% names(r$groups)) name <- names(r$groups)[1]
+    group_result(r, name)
   })
 
   ## -- output renderers ------------------------------------------------------
@@ -670,7 +654,7 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
                                        full_width = FALSE, position = "center")
     table <- kableExtra::kable_classic(table, full_width = FALSE, html_font = font)
     formulas <- gre_table_math(key)
-    if (key %in% c("growth", "group")) formulas <- c(formulas, gre_table_math("diagnostics"))
+    if (key == "growth") formulas <- c(formulas, gre_table_math("diagnostics"))
     htmltools::attachDependencies(
       tagList(div(style = "overflow-x: auto;", HTML(as.character(table))),
               tags$p(class = "text-muted", tags$small(tags$strong("Note. "), gre_table_note(key, res()$alpha))),
@@ -683,7 +667,7 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
   output$gre_growth_table <- renderUI({
     r <- res()
     if (is.null(r$growth)) return(tags$p("Tick Growth rates on the Data & Settings tab and run the analysis to see this table. The analyses you selected are on the other tabs."))
-    result_table(r$growth, "growth")
+    result_table(in_view(r$growth), "growth")
   })
   # Calculate with the run (not after the browser reports the panel visible),
   # so the calculator loader shows on this table while results are worked out.
@@ -693,7 +677,7 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
   output$gre_trend_table <- renderUI({
     r <- res()
     if (is.null(r$trend)) return(tags$p("Run Trend fitting on a nonconstant series to compare models."))
-    result_table(r$trend, "trend")
+    result_table(in_view(r$trend), "trend")
   })
   ## Plot workspaces (dir/gre_plot_workspace.R). Each button shows one figure at a
   ## time; the figure on screen is the one downloaded and used in the report.
@@ -703,29 +687,60 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
   lapply(gre_plot_keys, function(key) {
     observeEvent(input[[paste0("gre_show_", key)]], gre_active_plot(key), ignoreInit = TRUE)
   })
+  # The menu follows the data: with a group column the comparison buttons come first.
+  gre_grouped <- reactive({
+    group <- input$gre_group %||% ""
+    nzchar(group) && group %in% names(gre_data())
+  })
+  output$gre_grouped <- reactive(gre_grouped())
+  outputOptions(output, "gre_grouped", suspendWhenHidden = FALSE)
+  observeEvent(gre_grouped(), gre_active_plot(if (gre_grouped()) "group" else "fig_trend"))
+  lapply(c("forest", "paths", "index", "trends", "instab", "decomp"), function(kind) {
+    observeEvent(input[[paste0("gre_compare_", kind)]], {
+      updateSelectInput(session, "gre_ws_group_kind", selected = kind)
+      # Many small panels need the tallest view.
+      if (kind %in% c("paths", "index", "trends") && length(res()$groups) > 9L)
+        updateSliderInput(session, gre_ws_id("group", "screen"), value = 900)
+      gre_active_plot("group")
+    }, ignoreInit = TRUE)
+  })
+  lapply(c("map", "fig_growth"), function(key) {
+    observeEvent(input[[paste0("gre_compare_", key)]], gre_active_plot(key), ignoreInit = TRUE)
+  })
   output$gre_active_plot <- reactive(gre_active_plot())
   outputOptions(output, "gre_active_plot", suspendWhenHidden = FALSE)
 
-  ws <- function(key, build, originals = reactive(character()))
-    gre_ws_server(key, function(o) build(res(), o), originals, input, output, session, downloadHandler)
+  # Returns a function that draws the figure with the user's plot settings: for the
+  # group on screen by default, or for any other result (used by the report).
+  ws <- function(key, build, originals = reactive(character())) {
+    draw <- function(r, o) {
+      p <- build(r, o)
+      # Say which group a single-group figure shows.
+      if (!is.null(r$group_name) && !key %in% c("fig_growth", "group", "map") && o$show_title)
+        p <- p + ggplot2::labs(subtitle = paste0(r$group_col, ": ", r$group_name))
+      p
+    }
+    figure <- gre_ws_server(key, function(o) draw(plot_res(), o), originals, input, output, session, downloadHandler)
+    function(r = plot_res()) draw(r, attr(figure, "opts")())
+  }
 
-  gre_trend_plot_obj <- ws("trend", gre_ws_build_trend, reactive(names(res()$trend_fits)))
+  gre_trend_plot_obj <- ws("trend", gre_ws_build_trend, reactive(names(plot_res()$trend_fits)))
   publication_plots <- list(
-    fig_trend = ws("fig_trend", function(r, o) gre_ws_build_pub(r, o, "trend"), reactive(names(res()$trend_fits))),
+    fig_trend = ws("fig_trend", function(r, o) gre_ws_build_pub(r, o, "trend"), reactive(names(plot_res()$trend_fits))),
     fig_growth = ws("fig_growth", function(r, o) gre_ws_build_pub(r, o, "growth"), reactive({
-      r <- res()
+      r <- plot_res()
       if (is.null(r$group_comparison)) r$growth$Series else unique(r$group_comparison$Group)
     })),
-    fig_instab = ws("fig_instab", function(r, o) gre_ws_build_pub(r, o, "instability"), reactive(res()$instab$Series)),
-    fig_contrib = ws("fig_contrib", function(r, o) gre_ws_build_pub(r, o, "decomposition"), reactive(res()$decomp$Effect)))
-  explore_plot <- ws("explore", gre_ws_build_explore, reactive(res()$series))
+    fig_instab = ws("fig_instab", function(r, o) gre_ws_build_pub(r, o, "instability"), reactive(plot_res()$instab$Series)),
+    fig_contrib = ws("fig_contrib", function(r, o) gre_ws_build_pub(r, o, "decomposition"), reactive(plot_res()$decomp$Effect)))
+  explore_plot <- ws("explore", gre_ws_build_explore, reactive(plot_res()$series))
   ws("diag", gre_ws_build_diag)
-  ws("group", gre_ws_build_group, reactive(unique(res()$group_comparison$Group)))
-  ws("decomp", gre_ws_build_decomp, reactive(res()$decomp$Effect))
+  ws("group", gre_ws_build_group, reactive(unique(plot_res()$group_data$Group)))
+  ws("decomp", gre_ws_build_decomp, reactive(plot_res()$decomp$Effect))
   method_plots <- list(
-    period = ws("period", gre_ws_build_period, reactive(res()$series)),
+    period = ws("period", gre_ws_build_period, reactive(plot_res()$series)),
     map = ws("map", gre_ws_build_map, reactive({
-      r <- res()
+      r <- plot_res()
       if (is.null(r$group_data)) r$series else unique(as.character(r$group_data$Group))
     })),
     change = ws("change", gre_ws_build_change),
@@ -740,17 +755,17 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
       if (length(values)) selectInput(id, "Series", values, selected = isolate(input[[id]]))
     })
   }
-  gre_series_picker("fig_trend", reactive(names(res()$trend_fits)))
-  gre_series_picker("fig_growth", reactive(unique(res()$group_comparison$Series)))
-  gre_series_picker("diag", reactive(names(res()$residuals)))
-  gre_series_picker("group", reactive(unique(res()$group_comparison$Series)))
-  gre_series_picker("map", reactive(unique(res()$group_data$Series)))
+  gre_series_picker("fig_trend", reactive(names(plot_res()$trend_fits)))
+  gre_series_picker("fig_growth", reactive(unique(plot_res()$group_comparison$Series)))
+  gre_series_picker("diag", reactive(names(plot_res()$residuals)))
+  gre_series_picker("group", reactive(unique(plot_res()$group_data$Series)))
+  gre_series_picker("map", reactive(unique(plot_res()$group_data$Series)))
   for (key in c("change", "ita", "sen")) local({
     this <- key
-    gre_series_picker(this, reactive(res()$series))
+    gre_series_picker(this, reactive(plot_res()$series))
   })
   output$gre_ws_trend_series_ui <- renderUI({
-    choices <- names(res()$trend_fits)
+    choices <- names(plot_res()$trend_fits)
     if (length(choices) > 1L) {
       kept <- intersect(isolate(input$gre_ws_trend_series), choices)
       selectInput("gre_ws_trend_series", "Series to show", choices,
@@ -758,7 +773,7 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
     }
   })
   output$gre_ws_period_breaks_ui <- renderUI({
-    r <- res()
+    r <- plot_res()
     years <- sort(unique(suppressWarnings(as.numeric(r$raw[[r$year_col]]))))
     choices <- years[-c(1L, length(years))]
     if (length(choices)) {
@@ -768,7 +783,7 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
     }
   })
   output$gre_ws_explore_options <- renderUI({
-    r <- res()
+    r <- plot_res()
     kind <- input$gre_ws_explore_kind %||% "indexed"
     if (kind == "indexed") {
       years <- gre_index_years(r)
@@ -785,8 +800,27 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
 
   output$gre_group_comparison_table <- renderUI({
     r <- res()
-    if (is.null(r$group_comparison)) return(tags$p("Choose a grouping column and run Growth rates."))
-    result_table(r$group_comparison, "group")
+    if (is.null(r$group_summary)) return(tags$p("Choose a group column on the Data & Settings tab and run the analysis to compare groups."))
+    result_table(in_view(r$group_summary), "group")
+  })
+  output$gre_group_matrix_ui <- renderUI({
+    r <- res()
+    measures <- c("Compound growth rate, CGR (% per year)" = "CGR (%/yr)", "Endpoint CAGR (% per year)" = "CAGR (%/yr)",
+                  "Annual average growth, AAGR (% per year)" = "AAGR (%/yr)", "Mean" = "Mean",
+                  "Mann-Kendall trend" = "Trend", "Sen's slope (units per year)" = "Sen slope/yr",
+                  "Instability, CDVI (%)" = "CDVI (%)", "Coefficient of variation, CV (%)" = "CV (%)")
+    have <- unlist(lapply(r[c("growth", "mk", "instab")], names))
+    measures <- measures[measures %in% have]
+    if (is.null(r$groups) || !length(measures)) return(NULL)
+    kept <- isolate(input$gre_group_measure)
+    tagList(selectInput("gre_group_measure", "Measure to compare", measures, width = "360px",
+                        selected = if (length(kept) && kept %in% measures) kept else measures[[1]]),
+            uiOutput("gre_group_matrix"), tags$hr())
+  })
+  output$gre_group_matrix <- renderUI({
+    r <- res()
+    d <- gre_group_matrix(r, input$gre_group_measure %||% "")
+    if (!is.null(d)) result_table(d, "matrix")
   })
   output$gre_quality_table <- renderUI(result_table(res()$quality, "quality"))
 
@@ -795,20 +829,20 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
   output$gre_mk_table <- renderUI({
     r <- res()
     if (is.null(r$mk)) return(tags$p("Select Mann-Kendall and Sen's slope, then run the analysis."))
-    result_table(r$mk, "mk")
+    result_table(in_view(r$mk), "mk")
   })
 
   output$gre_instab_table <- renderUI({
     r <- res()
     if (is.null(r$instab)) return(tags$p("Run Instability to see CV and CDVI."))
-    result_table(r$instab, "instab")
+    result_table(in_view(r$instab), "instab")
   })
   output$gre_decomp_table <- renderUI({
     r <- res()
     notice <- function(message) div(class = "well well-sm text-muted", role = "status", message)
     if (is.null(r$decomp))
       return(notice(r$decomp_msg %||% "Select Area-Yield decomposition and run the analysis. Your file needs numeric Area and Production columns."))
-    tagList(result_table(r$decomp, "decomp"), if (!is.null(r$decomp_msg)) notice(r$decomp_msg))
+    tagList(result_table(in_view(r$decomp), "decomp"), if (!is.null(r$decomp_msg)) notice(r$decomp_msg))
   })
 
   ## -- Interpretation tab (RBD's RAISINS Assistant flow) ---------------------
@@ -823,9 +857,20 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
     shinyjs::runjs("window.raisinsGreStopped=true; clearTimeout(window.raisinsGreTimer); ['output_path_typing_gre','typed-gre-full','typed-gre-plain'].forEach(function(id){var out=document.getElementById(id); if(out){out.textContent=''; if('value' in out) out.value='';}});")
   }
   # The write-up is a snapshot: a new Run or a new alpha clears it.
-  observeEvent(list(input$rcbd_submit, gre_submitted(), input$gre_alpha), {
+  observeEvent(list(input$rcbd_submit, gre_submitted(), input$gre_alpha, input$gre_interp_group), {
     gre_clear_interpretation()
   }, ignoreInit = TRUE, priority = 100)
+
+  # Grouped data: a summary of all the groups, or the full text for one of them.
+  output$gre_interp_group_ui <- gre_group_picker("gre_interp_group", "Interpretation for:", c("All groups (summary)" = ""))
+  shown_interpretation <- reactive({
+    r <- res()
+    name <- input$gre_interp_group %||% ""
+    if (!name %in% names(r$groups)) return(r$interp)
+    one <- r$groups[[name]]
+    text <- gre_interpretation_text(c(one, list(year = one$raw[[one$year_col]])))
+    paste0(r$group_col, ": ", name, "\n\n", text)
+  })
 
   output$var_AI_path_actionbttn_gre <- renderUI({
     if (!isTRUE(input$checkforAI_gre)) return(NULL)
@@ -835,7 +880,7 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
 
   observeEvent(input$aibttn_path_gre, {
     req(isTRUE(input$checkforAI_gre))
-    final_plain <- trimws(res()$interp)
+    final_plain <- trimws(shown_interpretation())
     gre_interpretation_ready(TRUE)
 
     output$AI_typing_path_gre <- renderUI({
@@ -1008,20 +1053,22 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
   ## -- Statistical Report tab (RBD full-report layout; shown only after Run) --
   gre_report_tables <- c(growth = "Growth rates", trend = "Trend fitting",
                          mk = "Mann-Kendall trend test", instab = "Instability",
-                         decomp = "Area-Yield decomposition", group_comparison = "Group and combined growth")
+                         decomp = "Area-Yield decomposition", group_summary = "Group comparison")
   gre_report_notes  <- c(growth = "CGR, CAGR and AAGR for each series",
                          trend  = "Linear, quadratic, cubic and exponential fits compared by AICc on the original scale",
                          mk     = "Kendall's \u03c4, p-value and Sen's slope with its confidence interval",
                          instab = "Coefficient of variation and Cuddy-Della Valle Index",
                          decomp = "Area, yield and interaction effects on production change",
-                         group_comparison = "Growth estimates, confidence intervals and derived yield by group and for the combined series")
+                         group_summary = "The main result of every analysis, side by side for each group")
   gre_report_option <- function(label, description)
     tagList(span(class = "stat-report-option-title", label),
             span(class = "stat-report-option-description", description))
 
+  report_form <- new.env()
   output$gre_report_body <- renderUI({
     req(gre_submitted())
     r <- res(); req(r)
+    grouped <- !is.null(r$groups)
     avail <- names(gre_report_tables)[vapply(names(gre_report_tables),
                                              function(k) !is.null(r[[k]]), logical(1))]
     sections <- c(interp = "Interpretation", plot = "Fitted-trend figure",
@@ -1032,10 +1079,37 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
                        publication = "Every available figure from the Publication figures buttons",
                        exploration = "Uses the current selections in Plots & Graphs \u2192 Explore Data",
                        methods = "Period-wise growth, growth-instability map, change point, innovative trend and Sen's slope")
-    if (!length(r$trend_fits)) sections <- sections[names(sections) != "plot"]
-    prev_tables   <- isolate(input$gre_report_tables)
-    prev_sections <- isolate(input$gre_report_sections)
+    if (grouped) {
+      avail <- c(intersect(c("group_summary", "decomp"), avail), setdiff(avail, c("group_summary", "decomp")))
+      gre_report_tables[c("group_summary", "growth", "trend", "mk", "instab")] <- c("Results by series",
+        "Detail: growth rates", "Detail: trend models", "Detail: Mann-Kendall test", "Detail: instability")
+      gre_report_notes[["group_summary"]] <- "One compact table for each series, with a row for every group and the main result of each analysis"
+      gre_report_notes[["growth"]] <- "Adds AAGR, coverage and residual diagnostics. A row for every series in every group"
+      gre_report_notes[["trend"]] <- "All four models. Four rows for every series in every group, so this table is long"
+      sections[c("plot", "publication", "exploration")] <- c("Growth and trend figures", "More comparison figures", "Current exploratory chart")
+      section_notes[c("plot", "publication", "exploration", "methods")] <- c(
+        "For each series: compound growth of all the groups, and a small panel of the fitted trend for each group",
+        "Indexed growth and instability for each series, and the decomposition of all the groups",
+        "The current Explore Data chart, as a small panel for each group",
+        "Growth-instability maps, and small panels of period-wise growth, change point, innovative trend and Sen's slope for each group")
+    }
+    if (!length(r$trend_fits) && !grouped) sections <- sections[names(sections) != "plot"]
+    # Choices are kept between runs, but not between a single series and grouped data.
+    same_form <- identical(report_form$grouped, grouped)
+    report_form$grouped <- grouped
+    prev_tables   <- if (same_form) isolate(input$gre_report_tables)
+    prev_sections <- if (same_form) isolate(input$gre_report_sections)
     tagList(
+      if (grouped) {
+        kept <- intersect(isolate(input$gre_report_groups), names(r$groups))
+        tags$fieldset(class = "stat-report-panel", style = "margin-bottom:16px;",
+          tags$legend(icon("layer-group"), " Groups to include"),
+          p(class = "stat-report-note", "The tables, figures, key findings and interpretation cover only the groups you select."),
+          pickerInput("gre_report_groups", NULL, names(r$groups), multiple = TRUE, width = "100%",
+            selected = if (length(kept)) kept else names(r$groups),
+            options = pickerOptions(container = "body", actionsBox = TRUE, liveSearch = TRUE, size = 10,
+                                    title = "Select at least one group", selectedTextFormat = "count > 6")))
+      },
       div(class = "stat-report-grid",
         tags$fieldset(class = "stat-report-panel stat-report-tables",
           tags$legend("Statistical tables"),
@@ -1043,7 +1117,7 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
           checkboxGroupInput("gre_report_tables", NULL,
             choiceNames  = lapply(avail, function(k) gre_report_option(gre_report_tables[[k]], gre_report_notes[[k]])),
             choiceValues = avail,
-            selected = if (is.null(prev_tables)) avail else intersect(prev_tables, avail),
+            selected = if (is.null(prev_tables)) (if (grouped) intersect(c("group_summary", "decomp"), avail) else avail) else intersect(prev_tables, avail),
             width = "100%")),
         tags$fieldset(class = "stat-report-panel stat-report-sections",
           tags$legend("Report sections"),
@@ -1061,7 +1135,8 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
   })
 
   output$gre_report_download_ui <- renderUI({
-
+    if (!is.null(res()$groups) && !length(input$gre_report_groups))
+      return(div(class = "text-danger", "Select at least one group to download the report."))
     downloadButton("gre_download_report", "Download statistical report", class = "btn-success")
   })
 
@@ -1076,11 +1151,26 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
     ))
     on.exit(removeModal())
     r <- res()
+    grouped <- !is.null(r$groups)
+    # A tab download follows that tab's own group choice; the report has its own picker.
+    if (grouped) {
+      view <- input$gre_view %||% ""
+      chosen <- if (is.null(tab) || identical(tab, "plots")) input$gre_report_groups else if (nzchar(view)) view
+      chosen <- intersect(names(r$groups), if (length(chosen)) chosen else names(r$groups))
+      r <- gre_subset_groups(r, chosen)
+      r$quality <- rbind(r$quality, data.frame(Item = "Groups in this report", Detail =
+        if (length(chosen) == length(res()$groups)) paste("All", length(chosen)) else
+          paste0(length(chosen), " of ", length(res()$groups), if (length(chosen) <= 8L) paste0(": ", paste(chosen, collapse = ", ")))))
+    }
+    chosen_result <- r
+    analyses <- names(Filter(Negate(is.null), r[c("growth", "trend", "mk", "instab", "decomp")]))
     # Leave out what the user unticked; the Rmd skips NULL tables.
     for (k in setdiff(names(gre_report_tables), keep)) r[k] <- list(NULL)
-    findings <- gre_report_findings(r, gre_digits_value())
+    findings <- gre_report_findings(if (grouped && is.null(tab)) chosen_result else r, gre_digits_value())
     if (identical(tab, "interpretation")) {
-      r$interp <- res()$interp
+      r$interp <- shown_interpretation()
+    } else if (grouped && "interp" %in% secs) {
+      r$interp <- gre_interpretation_text(c(chosen_result, list(year = chosen_result$raw[[r$year_col]])))
     } else if ("interp" %in% secs && length(intersect(keep, names(gre_report_tables)))) {
       r$interp <- gre_interpretation_text(c(r[setdiff(names(r), "trend_fits")], list(
         year = r$raw[[r$year_col]], trend_fits = if ("trend" %in% keep) r$trend_fits else list())))
@@ -1116,22 +1206,41 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
                     pandoc_args  = raisins_font_pdf_args(font, normalizePath("www/fonts", winslash = "/"))))
     # The report uses the trend plot exactly as customised in its workspace.
     plot_path <- NA
-    if ("plot" %in% secs && length(r$trend_fits)) {
+    extra_figures <- figure_series <- list()
+    captions <- as.list(gre_ws_titles)
+    if (grouped) {
+      # Handled with the other grouped figures below.
+    } else if ("plot" %in% secs && length(r$trend_fits)) {
       plot_path <- file.path(td, "gre_trend.png")
       ggplot2::ggsave(plot_path, gre_trend_plot_obj(), width = 8, height = 5, dpi = 150, bg = "white")
     }
-    extra_figures <- list()
-    figure_sets <- list(publication = publication_plots, exploration = list(exploration = explore_plot),
-                        methods = method_plots)
+    # Each entry draws one figure. Grouped data: comparisons show all the groups, and
+    # figures of one group become small panels, many to a page.
+    figure_sets <- if (grouped) {
+      panels <- function(plots) unlist(lapply(names(plots), function(key) gre_group_panels(chosen_result, key,
+        function(name) plots[[key]](group_result(chosen_result, name)), captions[[key]] %||% "Exploratory chart",
+        series = gre_ws_opts(input, key)$get("series", chosen_result$series[1]))), recursive = FALSE)
+      list(plot = c(gre_group_figures(chosen_result, input, "forest"),
+                    if (length(chosen_result$trend_fits)) gre_group_figures(chosen_result, input, "trends")),
+           publication = gre_group_figures(chosen_result, input, c("index", "instab", "decomp")),
+           exploration = panels(list(exploration = explore_plot)),
+           methods = c(gre_group_figures(chosen_result, input, "map"),
+                       panels(method_plots[setdiff(names(method_plots), "map")])))
+    } else lapply(list(publication = publication_plots, exploration = list(exploration = explore_plot),
+                       methods = method_plots),
+                  function(plots) lapply(plots, function(draw) list(draw = draw)))
     for (set in intersect(names(figure_sets), secs)) {
       made <- 0L
       for (key in names(figure_sets[[set]])) {
+        figure <- figure_sets[[set]][[key]]
         # A figure the data cannot support is left out; the others still go in.
-        plot <- tryCatch(figure_sets[[set]][[key]](), shiny.silent.error = function(e) NULL)
+        plot <- tryCatch(figure$draw(), shiny.silent.error = function(e) NULL)
         if (is.null(plot)) next
         path <- file.path(td, paste0(key, ".png"))
-        ggplot2::ggsave(path, plot, width = 8, height = 5, dpi = 200, bg = "white")
+        ggplot2::ggsave(path, plot, width = 8, height = figure$height %||% 5, dpi = if (grouped) 150 else 200, bg = "white")
         extra_figures[[key]] <- path
+        if (!is.null(figure$caption)) captions[[key]] <- figure$caption
+        if (!is.null(figure$series)) figure_series[[key]] <- figure$series
         made <- made + 1L
       }
       if (!made) showNotification(paste("The", set, "figures were unavailable and were omitted."), type = "warning")
@@ -1139,11 +1248,11 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
     if (format == "Excel") {
       tables <- r[intersect(keep, names(gre_report_tables))]
       tables <- Filter(Negate(is.null), tables)
-      if (identical(tab, "plots")) tables$annual_data <- r$raw[c(r$year_col, r$series)]
+      if (identical(tab, "plots")) tables$annual_data <- r$raw[c(r$group_col, r$year_col, r$series)]
       if (!is.null(r$interp))
         tables$interpretation <- data.frame(Interpretation = strsplit(r$interp, "\n\n", fixed = TRUE)[[1]])
       gre_export_xlsx(file, tables, quality, c(trend = plot_path, unlist(extra_figures)),
-                     style, gre_digits_value(), r$alpha, title)
+                     style, gre_digits_value(), r$alpha, title, captions)
       return(invisible(NULL))
     }
     file.copy("growth_rate_report.Rmd", file.path(td, "growth_rate_report.Rmd"), overwrite = TRUE)
@@ -1155,12 +1264,14 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
         font        = font,
         digits      = gre_digits_value(),
         growth = r$growth, trend = r$trend, mk = r$mk,
-        instab = r$instab, decomp = r$decomp, group_comparison = r$group_comparison, quality = quality,
+        instab = r$instab, decomp = r$decomp, group_summary = r$group_summary, quality = quality,
         header_text = switch(header, custom = gre_report_text(input$gre_header_text, ""),
                              default = if (format != "Word") "Statoberry" else "",
                              ""),
         logo_path = logo, logo_alignment = logo_alignment,
-        interp = r$interp, plot_path = plot_path, extra_figures = extra_figures,
+        interp = r$interp, plot_path = plot_path, extra_figures = extra_figures, figure_captions = captions, figure_series = figure_series,
+        grouped = grouped, analyses = if (grouped && !is.null(r$group_summary)) analyses,
+        group_tables = if (!is.null(r$group_summary)) gre_group_report_tables(chosen_result, gre_digits_value()),
         findings = findings, alpha = r$alpha),
       envir = new.env(parent = globalenv()), quiet = TRUE)
     if (identical(format, "Word")) {
@@ -1184,7 +1295,7 @@ gre_server <- function(input, output, session, shared, support_send = NULL) {
     growth = list(title = "Growth Rates", tables = "growth"),
     trend = list(title = "Trend", tables = c("trend", "mk")),
     instability = list(title = "Instability and Decomposition", tables = c("instab", "decomp")),
-    groups = list(title = "Group Comparison", tables = "group_comparison"),
+    groups = list(title = "Group Comparison", tables = "group_summary"),
     plots = list(title = "Plots and Graphs", sections = c("plot", "publication", "exploration", "methods")),
     quality = list(title = "Data Quality"),
     interpretation = list(title = "Interpretation", sections = "interp")
@@ -1394,61 +1505,19 @@ gre_growth_row <- function(series, year, y, cg) {
     `Lag-1 residual r` = cg$lag1, `Lag pairs` = cg$pairs, check.names = FALSE)
 }
 
-gre_panel_growth <- function(raw, combined, year_col, group_col, series, alpha) {
-  raw[[year_col]] <- as.numeric(as.character(raw[[year_col]]))
-  raw <- raw[order(raw[[year_col]]), , drop = FALSE]
-  groups <- split(raw, trimws(as.character(raw[[group_col]])))
-  frames <- c(list(combined), unname(groups))
-  area <- gre_measure_column(combined, year_col, "area")
-  production <- gre_measure_column(combined, year_col, "prod")
-  if (!is.na(area) && !is.na(production)) {
-    yield_name <- make.unique(c(series, "Derived yield (production / area)"))[length(series) + 1L]
-    frames <- lapply(frames, function(frame) {
-      a <- frame[[area]]
-      p <- frame[[production]]
-      frame[[yield_name]] <- ifelse(is.finite(a) & a > 0 & is.finite(p) & p >= 0, p / a, NA_real_)
-      frame
-    })
-    series <- c(series, yield_name)
-  }
-  group_names <- make.unique(c("Combined total", names(groups)))
-  tables <- paths <- list()
-  for (i in seq_along(frames)) {
-    frame <- frames[[i]]
-    year <- frame[[year_col]]
-    scope <- if (i == 1L) "Combined" else "Group"
-    for (name in series) {
-      y <- frame[[name]]
-      key <- length(tables) + 1L
-      cg <- gre_cgr(year, y, alpha)
-      tables[[key]] <- cbind(Group = group_names[i], Scope = scope,
-                            gre_growth_row(name, year, y, cg))
-      paths[[key]] <- data.frame(Group = group_names[i], Scope = scope,
-                                Year = year, Series = name, Value = y)
-    }
-  }
-  list(table = do.call(rbind, tables), data = do.call(rbind, paths))
-}
-
-gre_quality_summary <- function(raw, annual, year_col, group, requested, checks) {
+gre_quality_summary <- function(raw, annual, year_col, requested, checks) {
   years <- annual[[year_col]]
-  grouped <- nzchar(group) && group %in% names(raw)
-  group_names <- if (grouped) sort(unique(trimws(as.character(raw[[group]])))) else character()
   series_notes <- vapply(requested, function(name) {
     if (!name %in% checks$valid) return("Excluded by data checks")
     y <- annual[[name]]
     paste(sum(is.finite(y)), "usable annual values;", sum(!is.finite(y)), "missing annual values;",
-          sum(!is.finite(raw[[name]])), "missing input values;",
           sum(is.finite(y) & y <= 0), "nonpositive annual values")
   }, character(1))
   data.frame(
     Item = c("Year column", "Period", "Input rows", "Recorded years", "Unrecorded calendar years",
-             "Grouping", "Groups covered", names(series_notes)),
+             "Grouping", names(series_notes)),
     Detail = c(year_col, paste(min(years), max(years), sep = "\u2013"), nrow(raw), length(years),
-               max(years) - min(years) + 1 - length(years),
-               if (grouped) group else "Single annual series",
-               if (grouped) paste(length(group_names), "\u2014", paste(group_names, collapse = ", ")) else "Not applicable",
-               series_notes),
+               max(years) - min(years) + 1 - length(years), "Single annual series", series_notes),
     row.names = NULL)
 }
 
@@ -1462,18 +1531,6 @@ gre_measure_column <- function(df, year_col, pattern) {
 gre_is_ratio <- function(name) {
   grepl("yield|rate|ratio|percent|%|per[ _/-]|productivity|price|index|average|mean|share",
         name, ignore.case = TRUE)
-}
-
-gre_prepare_data <- function(df, year_col, series, group_col = "") {
-  df[[year_col]] <- as.numeric(as.character(df[[year_col]]))
-  if (nzchar(group_col) && group_col %in% names(df)) {
-    area_prod <- grep("area|prod", names(df), value = TRUE, ignore.case = TRUE)
-    area_prod <- area_prod[vapply(df[area_prod], is.numeric, logical(1)) & !gre_is_ratio(area_prod)]
-    cols <- setdiff(union(series, area_prod), c(year_col, group_col))
-    df <- stats::aggregate(df[cols], by = setNames(list(df[[year_col]]), year_col),
-                           FUN = function(x) if (all(is.finite(x))) sum(x) else NA_real_)
-  }
-  df[order(df[[year_col]]), , drop = FALSE]
 }
 
 gre_decomposition <- function(df, year_col) {
@@ -1509,7 +1566,7 @@ gre_table_cells <- function(d, digits) {
              formatC(x, digits = p_digits, format = "f"))
     } else {
       # R-squared keeps at least 4 decimals: 0.9998 must not read as a perfect 1.000.
-      formatC(x, digits = if (nm %in% c("Start year", "End year", "S", "Observations", "Lag pairs")) 0L
+      formatC(x, digits = if (nm %in% c("Start year", "End year", "S", "Observations", "Lag pairs", "CGR rank")) 0L
                           else if (identical(nm, "R-squared")) max(4L, digits) else digits, format = "f")
     }
     d[[nm]][!is.finite(x)] <- "\u2014"
@@ -1530,8 +1587,8 @@ gre_detect_group <- function(df, year_col) {
     group <- trimws(as.character(df[[name]]))
     if (anyNA(group) || any(!nzchar(group))) return(FALSE)
     n_groups <- length(unique(group))
-    n_groups > 1L && nrow(df) == length(unique(year)) * n_groups &&
-      !anyDuplicated(data.frame(year, group))
+    # Groups need not cover the same years, but most must have several of them.
+    n_groups > 1L && nrow(df) >= 3L * n_groups && !anyDuplicated(data.frame(year, group))
   }, logical(1))]
   preferred <- intersect(valid, candidates[named])
   if (length(preferred) == 1L) return(preferred)
@@ -1557,10 +1614,23 @@ gre_data_checks <- function(df, year_col, series, group_col = "") {
   grouped <- nzchar(group_col) && group_col %in% setdiff(names(df), year_col)
   if (grouped && !length(bad_year)) {
     group <- trimws(as.character(df[[group_col]]))
-    counts <- table(num, group)
-    if (anyNA(group) || any(!nzchar(group)) || any(counts != 1L))
-      add("Incomplete or duplicate group-year records", group_col,
-          "Annual totals require exactly one row for every group in every year and no missing group labels.", TRUE)
+    blank_group <- which(is.na(group) | !nzchar(group))
+    if (length(blank_group))
+      add("Missing group names", paste0(group_col, ": data row ", blank_group),
+          "Every row needs a group name. Please fill these in your original file.", TRUE)
+    repeated <- unique(paste(group, num)[duplicated(data.frame(group, num))])
+    if (length(repeated))
+      add("Repeated years within a group", repeated,
+          "Each group needs one row per year. If the file has another level, such as a crop within each district, keep one of its categories at a time.", TRUE)
+    n_years <- table(factor(group, levels = unique(group)))
+    short <- names(n_years)[n_years < 3L]
+    if (length(short) && length(short) < length(n_years))
+      add("Groups with too few years", short,
+          "Growth and trend results need at least three years, so they are blank for these groups.")
+    uneven <- names(n_years)[n_years < length(unique(num))]
+    if (length(uneven))
+      add("Groups with missing years", paste0(uneven, " (", n_years[uneven], " of ", length(unique(num)), " years)"),
+          "Each group is analysed over its own years, so compare their rates with care. Combined totals use only the years that every group has.")
   }
   if (!grouped) {
     dup <- unique(num[duplicated(num) & !is.na(num)])
@@ -1572,14 +1642,10 @@ gre_data_checks <- function(df, year_col, series, group_col = "") {
     add("Too few years", paste(length(unique(num[is.finite(num)])), "year(s) found"),
         "Growth and trend analysis needs at least 3 years of data.", TRUE)
 
+  where <- function(rows) paste0(if (grouped) paste0(df[[group_col]][rows], ", "), "year ", as.character(yr[rows]))
   rejected <- character()
   prints <- list()
   for (nm in intersect(series, setdiff(names(df), year_col))) {
-    if (grouped && gre_is_ratio(nm)) {
-      add("Non-additive series", nm,
-          "Yield, rates and other ratios cannot be summed across groups. Supply a correctly weighted annual series instead.")
-      rejected <- c(rejected, nm); next
-    }
     x <- df[[nm]]
     probe <- if (is.numeric(x)) x else suppressWarnings(as.numeric(as.character(x)))
     blank <- which(is.na(x) | (is.character(x) & !nzchar(trimws(as.character(x)))))
@@ -1594,17 +1660,17 @@ gre_data_checks <- function(df, year_col, series, group_col = "") {
           "Some entries are not valid numbers. Please check the entries listed above. This column will be skipped.")
       rejected <- c(rejected, nm); next
     }
-    usable_years <- if (grouped) sum(!vapply(split(probe, num), function(x) any(!is.finite(x)), logical(1))) else sum(is.finite(probe))
+    usable_years <- if (grouped) max(vapply(split(probe, trimws(as.character(df[[group_col]]))), function(x) sum(is.finite(x)), numeric(1))) else sum(is.finite(probe))
     if (usable_years < 3L) {
       add("Too few usable observations", nm, "At least three years with usable values are required for this series.")
       rejected <- c(rejected, nm); next
     }
     if (length(blank))
-      add("Missing values", paste0(nm, ": year ", as.character(yr[blank])),
-          "These years are omitted for this series. In grouped data a missing component makes the annual total unavailable.")
+      add("Missing values", paste0(nm, ": ", where(blank)),
+          "These years are omitted for this series. In grouped data the combined total is also unavailable for these years.")
     nonpos <- which(is.finite(probe) & probe <= 0)
     if (length(nonpos))
-      add("Zero or negative values", paste0(nm, ": year ", as.character(yr[nonpos]), " = ", probe[nonpos]),
+      add("Zero or negative values", paste0(nm, ": ", where(nonpos), " = ", probe[nonpos]),
           "CGR requires every observed value to be positive. CAGR requires positive endpoints. CV and CDVI require nonnegative values and a positive mean.")
     same <- names(prints)[vapply(prints, function(p) identical(p, as.numeric(probe)), logical(1))]
     if (length(same))
@@ -1621,6 +1687,15 @@ gre_data_checks <- function(df, year_col, series, group_col = "") {
   }
   if (out$blocked) out$valid <- character()
   out
+}
+
+## The group entry in the summary strip: how many groups, and what is combined.
+gre_group_note <- function(df, year_col, group_col, series) {
+  if (!group_col %in% names(df)) return(group_col)
+  n <- length(unique(trimws(as.character(df[[group_col]]))))
+  total <- if (year_col %in% names(df)) gre_total_group(df, year_col, group_col, series) else ""
+  paste0(group_col, " (", n, " groups, each analysed separately",
+         if (nzchar(total)) paste0("; \u201c", total, "\u201d is used as the total and is not added to the others"), ")")
 }
 
 ## ============================================================================
@@ -1646,6 +1721,7 @@ gre_join <- function(x) {
 }
 
 gre_interpretation_text <- function(r) {
+  grouped <- !is.null(r$groups)
   alpha <- r$alpha
   years <- r$year[is.finite(r$year)]
   span  <- if (length(years)) paste0(min(years), "\u2013", max(years)) else "the study period"
@@ -1665,7 +1741,17 @@ gre_interpretation_text <- function(r) {
 
   paras <- c(paras, paste0(
     sample(openings, 1), " Yearly data on ", gre_join(r$series), " covering ", span, " (", n_yr,
-    " years) were analysed. The selected significance level is ", alpha, "."))
+    " years) were analysed", if (grouped) paste0(" separately for each ", r$group_col, " (", gre_name_list(names(r$groups)), ")"),
+    ". The selected significance level is ", alpha, ".",
+    if (grouped && nzchar(r$combined)) if (r$combined_from_file)
+      paste0(" ", r$combined, " is the total recorded in the file and was not added to the other groups.") else
+      paste0(" ", r$combined, " is the sum over the groups in each year; its yield, where given, is total production divided by total area.")))
+
+  # Many groups are summarised; the text for a single group gives every figure.
+  if (grouped) {
+    paras <- c(paras, gre_group_paragraphs(r))
+    r[c("growth", "trend", "mk", "instab", "decomp", "trend_fits")] <- list(NULL)
+  }
 
   # Growth rates
   g <- r$growth
@@ -1684,8 +1770,8 @@ gre_interpretation_text <- function(r) {
     }, character(1))
     paras <- c(paras, paste0(
       "Growth rates. The CGR is estimated from the log-linear model ln(y) = a + bt fitted to all years, so it reflects the whole period; ",
-      "the CAGR uses only the first and last years and is therefore more sensitive to unusual end points. ",
-      paste(lines, collapse = " ")))
+      "the CAGR uses only the first and last years and is therefore more sensitive to unusual end points.",
+      " ", paste(lines, collapse = " ")))
   }
 
   # Trend fitting
@@ -1698,8 +1784,8 @@ gre_interpretation_text <- function(r) {
              if (length(r2) == 1L && is.finite(r2)) paste0(" (R-squared ", formatC(r2, digits = 4, format = "f"), ")"), ".")
     }, character(1))
     paras <- c(paras, paste0(
-      "Trend fitting. Eligible trend models were compared by AICc on the original response scale. ",
-      paste(lines, collapse = " ")))
+      "Trend fitting. Eligible trend models were compared by AICc on the original response scale.",
+      " ", paste(lines, collapse = " ")))
   }
 
   # Mann-Kendall + Sen's slope
@@ -1719,8 +1805,8 @@ gre_interpretation_text <- function(r) {
     }, character(1))
     paras <- c(paras, paste0(
       "Trend test. The non-parametric Mann-Kendall test checks for a steady rise or fall without assuming a straight line or normal errors, ",
-      "and Sen's slope gives a robust estimate of change per year. The p-value and interval assume independent observations. ",
-      paste(lines, collapse = " ")))
+      "and Sen's slope gives a robust estimate of change per year. The p-value and interval assume independent observations.",
+      " ", paste(lines, collapse = " ")))
   }
 
   # Instability
@@ -1733,8 +1819,8 @@ gre_interpretation_text <- function(r) {
     }, character(1))
     paras <- c(paras, paste0(
       "Instability. The coefficient of variation (CV) includes variation caused by the trend itself, whereas the ",
-      "Cuddy-Della Valle Index (CDVI) adjusts CV for the fitted linear trend. ",
-      paste(lines, collapse = " ")))
+      "Cuddy-Della Valle Index (CDVI) adjusts CV for the fitted linear trend.",
+      " ", paste(lines, collapse = " ")))
   }
 
   # Decomposition
@@ -1892,7 +1978,7 @@ gre_tour_steps <- function() {
         "Use this panel to choose your data.<br><br>",
         "&#8226; Upload your dataset (CSV / Excel).<br>",
         "&#8226; Select the <b>Year</b> column and the <b>Series</b> to analyse.<br>",
-        "&#8226; Optionally pick a <b>Group</b> column to sum groups by year.<br>",
+        "&#8226; Optionally pick a <b>Group</b> column to analyse every group separately.<br>",
         "&#8226; Click <b>Run Analysis</b>."
       ),
       # Main panel
@@ -1923,7 +2009,7 @@ gre_tour_steps <- function() {
       # Group comparison
       paste0(
         "<b>Group Comparison</b><br><br>",
-        "If you chose a <b>Group column</b>, growth estimates for each group and for the combined series appear here."
+        "If you chose a <b>Group column</b>, the groups are compared side by side here, for every analysis you ran."
       ),
       # Plots & Graphs
       paste0(
@@ -2123,7 +2209,7 @@ gre_table_math <- function(key) {
       "Share: each effect as a percentage of the total change in production." =
         r"(\text{Share}(\%)=100\,\frac{\text{effect}}{\Delta P})"
     ),
-    group = c(growth,
+    group = c(growth[c(1, 5)],
       "Combined yield: total production divided by total area over the groups g, within each year." =
         r"(Y_{\mathrm{combined},t}=\frac{\sum_g P_{g,t}}{\sum_g A_{g,t}})"),
     character()
@@ -2173,18 +2259,18 @@ gre_table_formulas <- function(key) {
                "Area effect = starting yield x area change. Yield effect = starting area x yield change. Interaction = area change x yield change.",
                "Total production change = area effect + yield effect + interaction.",
                "Share (%) = 100 x contribution / total production change."),
-    group = c("Combined yield = sum of production / sum of area within each year.", growth),
+    group = c("Combined yield = sum of production / sum of area within each year.", growth[c(1, 4)]),
     character()
   )
 }
 
-gre_export_xlsx <- function(file, tables, quality, figures, style, digits, alpha, title) {
+gre_export_xlsx <- function(file, tables, quality, figures, style, digits, alpha, title, captions = list()) {
   wb <- openxlsx::createWorkbook(title = title)
   labels <- c(growth = "Growth rates", trend = "Trend models", mk = "Trend test",
-              instab = "Instability", decomp = "Decomposition", group_comparison = "Group comparison",
+              instab = "Instability", decomp = "Decomposition", group_summary = "Group comparison",
               annual_data = "Annual data", interpretation = "Interpretation", quality = "Data quality")
   keys <- c(growth = "growth", trend = "trend", mk = "mk", instab = "instab",
-            decomp = "decomp", group_comparison = "group", quality = "quality")
+            decomp = "decomp", group_summary = "group", quality = "quality")
   tables$quality <- quality
   for (name in names(tables)) {
     d <- tables[[name]]
@@ -2194,7 +2280,7 @@ gre_export_xlsx <- function(file, tables, quality, figures, style, digits, alpha
     raisins_tstyle_xlsx(wb, sheet, nrow = nrow(d) + 1L, ncol = ncol(d), style = style)
     openxlsx::freezePane(wb, sheet, firstRow = TRUE)
     numbers <- which(vapply(d, is.numeric, logical(1)) &
-      !names(d) %in% c("Start year", "End year", "Observations", "Lag pairs", "S", "CGR p", "p-value", "R-squared"))
+      !names(d) %in% c("Start year", "End year", "Observations", "Lag pairs", "S", "CGR rank", "CGR p", "p-value", "R-squared"))
     if (length(numbers) && nrow(d) && !identical(name, "annual_data")) {
       format <- if (digits > 0) paste0("0.", strrep("0", digits)) else "0"
       openxlsx::addStyle(wb, sheet, openxlsx::createStyle(numFmt = format),
@@ -2206,7 +2292,7 @@ gre_export_xlsx <- function(file, tables, quality, figures, style, digits, alpha
     if (name %in% names(keys)) {
       key <- keys[[name]]
       formulas <- gre_table_formulas(key)
-      if (key %in% c("growth", "group")) formulas <- c(formulas, gre_table_formulas("diagnostics"))
+      if (key == "growth") formulas <- c(formulas, gre_table_formulas("diagnostics"))
       notes <- c(paste("Note.", gre_table_note(key, alpha)),
                  if (length(formulas)) c("How these were calculated", formulas))
       openxlsx::writeData(wb, sheet, notes, startRow = nrow(d) + 3L, colNames = FALSE)
@@ -2222,7 +2308,9 @@ gre_export_xlsx <- function(file, tables, quality, figures, style, digits, alpha
   for (name in names(figures)[!is.na(figures)]) {
     sheet <- paste("Figure", name)
     openxlsx::addWorksheet(wb, sheet)
-    openxlsx::insertImage(wb, sheet, figures[[name]], width = 8, height = 5)
+    if (!is.null(captions[[name]])) openxlsx::writeData(wb, sheet, captions[[name]])
+    size <- dim(magick::image_read(figures[[name]])[[1]])
+    openxlsx::insertImage(wb, sheet, figures[[name]], startRow = 3, width = 8, height = 8 * size[3] / size[2])
   }
   openxlsx::saveWorkbook(wb, file, overwrite = TRUE)
 }
@@ -2237,14 +2325,16 @@ gre_table_note <- function(key, alpha) {
                "interval and the p-value assume independent observations. P-values are unadjusted across series."),
     instab = "CV is the coefficient of variation. CDVI adjusts CV using the fitted linear trend. Both require nonnegative observations and a positive mean.",
     decomp = "Shares use total endpoint production change as the denominator and are undefined when it is zero. Offsetting contributions can yield negative shares or shares above 100%.",
-    group = paste("Combined yield is total production divided by total area. The", level,
-                  "intervals describe individual model estimates. They do not test differences between groups."),
-    quality = "For grouped data, an annual total is unavailable if a component value is missing."
+    group = "Each group is analysed separately with its own observations. Rank 1 is the fastest compound growth among the groups; the combined series is not ranked. These are descriptive comparisons and do not test differences between groups. The full estimates and intervals are in the other tables.",
+    series = "Groups are in order of compound growth, fastest first, with the combined series last. CI is the confidence interval of the CGR. Trend is the Mann-Kendall result, Sen slope is the change in series units per year, and Best fit is the trend model with the lowest AICc. Each group is analysed on its own observations, and differences between groups are not tested.",
+    matrix = "Each value comes from that group's own observations. A dash means the measure is not available. Differences between groups are not tested.",
+    quality = "A combined total is available only for years in which every group has a value."
   )
 }
 
 gre_report_findings <- function(r, digits) {
   findings <- character()
+  if (!is.null(r$groups)) return(gre_group_findings(r, digits))
   if (!is.null(r$growth)) {
     g <- gre_table_cells(r$growth, digits)
     ok <- is.finite(r$growth$`CGR (%/yr)`)

@@ -34,7 +34,7 @@ get_gre_system_prompt <- function(user = NULL, plan = NULL, context = NULL) {
     "- Mann-Kendall tests for a monotonic trend, not a straight line, and assumes independent observations. Its p-values are not adjusted across series. Sen's slope is in series units per year.",
     "- CV includes any steady trend; CDVI adjusts CV for the fitted linear trend, so it describes instability around the trend. Lower values mean a more stable series.",
     "- In the decomposition, area, yield and interaction effects add up to the change in production between the end periods. Effects in opposite directions can give negative shares or shares above 100%.",
-    "- Group comparisons are descriptive, not formal tests of differences between groups. Only additive series such as area and production should be summed across groups.",
+    "- Group comparisons are descriptive, not formal tests of differences between groups. With a group column every analysis is run separately for each group, so always say which group a value belongs to. The combined series is either a total row from the file or the sum of the groups; only additive series such as area and production are summed.",
     "- Do not claim why a series changed unless the user supplies that information; offer possible explanations only as possibilities to check.",
     "- FORMATTING: Plain text only. No Markdown. No ##, ###, ####. No **bold**. No *italic*. No bullet symbols. No headers of any kind. Write in simple sentences and paragraphs only.",
     "- Never promise a download button",

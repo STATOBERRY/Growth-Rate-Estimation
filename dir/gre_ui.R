@@ -113,6 +113,9 @@ gre_plot_panel <- function(key, ...) {
   conditionalPanel(sprintf("output.gre_active_plot == '%s'", key), ...)
 }
 
+# Buttons that move to the "Compare groups" row when a group column is used.
+gre_ungrouped_only <- function(...) conditionalPanel("output.gre_grouped !== true", ...)
+
 # Results content, shown after Run.
 gre_results <- function(...) {
   conditionalPanel("output.submitClicked == true", div(class = "gre-styled-results", ...))
@@ -456,8 +459,8 @@ gre_ui <- function() {
         gre_bar_slot(),
         gre_wait_note(),
         gre_results(
-          gre_heading("Group and combined growth", "groups"),
-          div(class = "gre-note", "Estimates are descriptive comparisons across groups. If your data contain area and production, the app also derives yield using the supplied units."),
+          gre_heading("Group comparison", "groups"),
+          uiOutput("gre_group_matrix_ui"),
           uiOutput("gre_group_comparison_table"),
           gre_tab_download_ui("groups")
         )
@@ -467,10 +470,26 @@ gre_ui <- function() {
         tags$br(),
         gre_wait_note(),
         conditionalPanel("output.submitClicked == true",
+          # With a group column: one button per comparison, then the single-group figures.
+          conditionalPanel("output.gre_grouped === true",
+            div(class = "gre-plot-group", "Compare groups"),
+            div(class = "gre-plot-icons",
+              gre_icon_button("gre_compare_forest", "Interaction2.png", "Compound Growth by Group"),
+              gre_icon_button("gre_compare_paths", "Interaction.png", "Group Time Series"),
+              gre_icon_button("gre_compare_index", "Line.png", "Indexed Growth"),
+              gre_icon_button("gre_compare_trends", "Linecon.png", "Fitted Trend for Each Group"),
+              gre_icon_button("gre_compare_instab", "Dist.png", "Instability by Group"),
+              gre_icon_button("gre_compare_decomp", "Bar.png", "Area-Yield Decomposition by Group"),
+              gre_icon_button("gre_compare_map", "3DPlot.png", "Growth-Instability Map"),
+              gre_icon_button("gre_compare_fig_growth", "Summary.png", "Compound Growth (Publication Style)")
+            ),
+            tags$br(),
+            uiOutput("gre_plot_group_ui")
+          ),
           div(class = "gre-plot-group", "Publication figures"),
           div(class = "gre-plot-icons",
             gre_icon_button("gre_show_fig_trend", "Linecon.png", "Observed and Fitted Trend"),
-            gre_icon_button("gre_show_fig_growth", "Summary.png", "Compound Growth"),
+            gre_ungrouped_only(gre_icon_button("gre_show_fig_growth", "Summary.png", "Compound Growth")),
             gre_icon_button("gre_show_fig_instab", "Dist.png", "Instability"),
             gre_icon_button("gre_show_fig_contrib", "Bar.png", "Area-Yield Contributions")
           ),
@@ -479,13 +498,12 @@ gre_ui <- function() {
             gre_icon_button("gre_show_explore", "Pair.png", "Explore Data"),
             gre_icon_button("gre_show_trend", "Line.png", "All Fitted Trends"),
             gre_icon_button("gre_show_diag", "QQ.png", "Growth Diagnostics"),
-            gre_icon_button("gre_show_group", "Interaction.png", "Group Plots"),
             gre_icon_button("gre_show_decomp", "Box.png", "Decomposition")
           ),
           div(class = "gre-plot-group", "Methods from recent studies"),
           div(class = "gre-plot-icons",
             gre_icon_button("gre_show_period", "Violin.png", "Period-Wise Growth"),
-            gre_icon_button("gre_show_map", "3DPlot.png", "Growth-Instability Map"),
+            gre_ungrouped_only(gre_icon_button("gre_show_map", "3DPlot.png", "Growth-Instability Map")),
             gre_icon_button("gre_show_change", "Interaction2.png", "Change Point"),
             gre_icon_button("gre_show_ita", "Circular.png", "Innovative Trend"),
             gre_icon_button("gre_show_sen", "3DLine.png", "Sen's Slope Trend")
@@ -517,10 +535,13 @@ gre_ui <- function() {
               selectInput("gre_ws_diag_kind", "Chart",
                 c("Residuals over time" = "residual", "One-year residual lag" = "lag")),
               uiOutput("gre_ws_diag_series_ui")))),
-          gre_plot_panel("group", gre_ws_ui("group", "Group Plots",
+          gre_plot_panel("group", gre_ws_ui("group", "Compare Groups",
             selector = tagList(
               selectInput("gre_ws_group_kind", "Chart",
-                c("Compound growth by group" = "forest", "Group time series" = "paths")),
+                c("Compound growth by group" = "forest", "Group time series" = "paths",
+                  "Indexed growth (first common year = 100)" = "index",
+                  "Fitted trend for each group" = "trends", "Instability by group" = "instab",
+                  "Area-yield decomposition by group" = "decomp")),
               uiOutput("gre_ws_group_series_ui")))),
           gre_plot_panel("decomp", gre_ws_ui("decomp", "Area-Yield Decomposition",
             extra = checkboxInput("gre_ws_decomp_values", "Show values on the bars", TRUE))),
@@ -572,6 +593,7 @@ gre_ui <- function() {
               "I'm not a robot and I have checked that on running analysis there was no error reported",
               FALSE)
           ),
+          uiOutput("gre_interp_group_ui"),
           uiOutput("var_AI_path_actionbttn_gre"),
           tags$style("#output_path_typing_gre { white-space: pre-line; font-size: 14px; }"),
           tags$br(),
@@ -635,6 +657,7 @@ gre_ui <- function() {
         "output.submitClicked == true", id = "gre_results_bar",
         wellPanel(
           style = "background-color:#eef2da; border:1px solid #ddd; border-radius:3px; padding:15px;",
+          uiOutput("gre_view_ui"),
           fluidRow(
             column(2, numericInput("gre_digits", "Digits after decimal", value = 3, min = 0, max = 6)),
             column(2, selectInput("gre_font", "Select Font:",

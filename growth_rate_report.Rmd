@@ -14,6 +14,7 @@ header-includes:
 - \usepackage{array}
 - \usepackage{float}
 - \usepackage{graphicx}
+- \floatplacement{figure}{H}
 - \newsavebox{\gretablebox}
 params:
   report_title: "Growth Rate Estimation and Trend Analysis Report"
@@ -25,7 +26,7 @@ params:
   mk: NULL
   instab: NULL
   decomp: NULL
-  group_comparison: NULL
+  group_summary: NULL
   quality: NULL
   header_text: ""
   logo_path: NULL
@@ -33,6 +34,11 @@ params:
   interp: NULL
   plot_path: NULL
   extra_figures: NULL
+  figure_captions: NULL
+  figure_series: NULL
+  grouped: false
+  analyses: NULL
+  group_tables: NULL
   findings: NULL
   alpha: 0.05
 ---
@@ -62,7 +68,7 @@ markdown_text <- function(value) {
   }, character(1), USE.NAMES = FALSE)
 }
 
-tbl <- function(d, cap, key) {
+tbl <- function(d, cap, key, rows_per_page = 20) {
   if (is.null(d) || !nrow(d)) return(invisible(NULL))
   align <- ifelse(vapply(d, is.numeric, logical(1)), "r", "l")
   d <- gre_table_cells(as.data.frame(d), params$digits)
@@ -72,7 +78,7 @@ tbl <- function(d, cap, key) {
       full_width = FALSE, html_font = params$font))
   } else if (is_pdf && !identical(names(d), c("Item", "Detail"))) {
     # Keep natural table size and shrink only when the table is wider than the page.
-    pages <- split(seq_len(nrow(d)), ceiling(seq_len(nrow(d)) / 20))
+    pages <- split(seq_len(nrow(d)), ceiling(seq_len(nrow(d)) / rows_per_page))
     for (rows in pages) {
       table <- kable(d[rows, , drop = FALSE], format = "latex", booktabs = TRUE,
                      row.names = FALSE, align = align)
@@ -89,8 +95,10 @@ tbl <- function(d, cap, key) {
     print(kable(d, format = "pipe", caption = cap, row.names = FALSE, align = align))
   }
   cat("\n\n*Note.* ", markdown_text(gre_table_note(key, params$alpha)), "\n\n", sep = "")
+  # Grouped reports have many tables, and the Methods section holds the formulas.
+  if (isTRUE(params$grouped)) return(invisible(NULL))
   formulas <- gre_table_math(key)
-  if (key %in% c("growth", "group")) formulas <- c(formulas, gre_table_math("diagnostics"))
+  if (key == "growth") formulas <- c(formulas, gre_table_math("diagnostics"))
   if (length(formulas)) {
     cat("**How these were calculated**\n\n")
     for (i in seq_along(formulas)) {
@@ -129,6 +137,16 @@ if (length(params$findings)) {
 
 ```{r method-flags, include=FALSE}
 has <- function(x) !is.null(x) && NROW(x) > 0
+used <- function(key) has(params[[key]]) || key %in% params$analyses
+figures_placed <- character()
+show_figures <- function(keys) {
+  for (key in keys) {
+    caption <- params$figure_captions[[key]]
+    if (is.null(caption)) caption <- "Selected exploratory chart"
+    cat("![", markdown_text(caption), "](<", params$extra_figures[[key]], ">){width=", if (isTRUE(params$grouped)) 100 else 90, "%}\n\n", sep = "")
+  }
+  figures_placed <<- c(figures_placed, keys)
+}
 has_plot <- !is.null(params$plot_path) && !is.na(params$plot_path) && file.exists(params$plot_path)
 ```
 
@@ -139,13 +157,13 @@ tbl(params$quality, "Data coverage and checks", "quality")
 ```
 
 ```{r method-heading, results='asis'}
-if (any(vapply(params[c("growth", "trend", "mk", "instab", "decomp", "group_comparison")], has, logical(1))))
+if (any(vapply(params[c("growth", "trend", "mk", "instab", "decomp", "group_summary")], has, logical(1))))
   cat("## Methods\n\n")
 ```
 
-The data are a yearly time series $Y_t$ observed at years $t_1 < t_2 < \dots < t_n$. Each selected numeric series is analysed separately; when a group column is chosen, additive series are first summed over a fixed set of groups for each year. A total is unavailable if any component value is missing. Time is measured as $t = \text{year} - t_1$, so $t = 0$ in the first year.
+The data are a yearly time series $Y_t$ observed at years $t_1 < t_2 < \dots < t_n$. Each selected numeric series is analysed separately and, when a group column is chosen, separately within each group. A total recorded in the file is analysed as it stands and is not added to the other groups; otherwise additive series are also summed over the groups for the years in which every group has a value. Time is measured as $t = \text{year} - t_1$, so $t = 0$ in the first year.
 
-```{asis, echo = has(params$growth)}
+```{asis, echo = used("growth")}
 ### Growth rates
 
 **Compound growth rate (CGR).** An exponential growth model is fitted to all years by ordinary least squares on the log scale:
@@ -163,7 +181,7 @@ Both observed endpoints must be positive. The estimate depends heavily on these 
 **Annual average growth rate (AAGR).** The arithmetic mean of percentage changes between adjacent calendar years with a positive starting value and a nonnegative ending value. Missing years are not bridged.
 ```
 
-```{asis, echo = has(params$trend)}
+```{asis, echo = used("trend")}
 ### Trend fitting
 
 Four trend models are fitted to each series:
@@ -178,7 +196,7 @@ Four trend models are fitted to each series:
 Models are compared by the small-sample corrected Akaike information criterion (AICc). All likelihoods refer to the observed response scale. Polynomial models use Gaussian errors, and the exponential model uses a lognormal likelihood with the transformation Jacobian. AICc is available when $n > k+1$, where $k$ includes the error variance. The plot shows the fitted mean of the eligible model with the lowest AICc. R-squared is calculated from these fitted means on the observed response scale for all four models, so the exponential value differs from one calculated on the log scale. It is descriptive and can only rise as polynomial terms are added, so model choice follows AICc. These are in-sample trends. The likelihood comparison assumes independent observations.
 ```
 
-```{asis, echo = has(params$mk)}
+```{asis, echo = used("mk")}
 ### Mann-Kendall trend test and Sen's slope
 
 The Mann-Kendall test (Mann, 1945; Kendall, 1975) is a non-parametric test for a monotonic trend; it does not assume a straight line or normally distributed errors. The test statistic is
@@ -196,7 +214,7 @@ The standardised statistic is $Z = (S - 1)/\sqrt{\operatorname{Var}(S)}$ if $S >
 The test assumes independent yearly observations. Serial correlation can affect p-values and intervals. The reported p-values are per series and are unadjusted for multiple testing.
 ```
 
-```{asis, echo = has(params$instab)}
+```{asis, echo = used("instab")}
 ### Instability
 
 The coefficient of variation, $\text{CV}\,(\%) = s / \bar Y \times 100$, measures total variability, including the part caused by the trend itself. The Cuddy-Della Valle Index (Cuddy and Della Valle, 1978) removes the trend using the adjusted $\bar R^2$ of the linear trend:
@@ -206,7 +224,7 @@ $$\text{CDVI}\,(\%) = \text{CV} \times \sqrt{1 - \bar R^2}.$$
 The adjusted R-squared is bounded below at zero so a poor fit does not increase the index above the CV. Both measures require nonnegative observations and a positive mean.
 ```
 
-```{asis, echo = has(params$decomp)}
+```{asis, echo = used("decomp")}
 ### Area-yield decomposition
 
 Production is area times yield, $P = A \times Y$, with yield computed as $P/A$. The change between the first (0) and last (1) year is split additively:
@@ -216,24 +234,44 @@ $$\Delta P = \underbrace{Y_0\,\Delta A}_{\text{area effect}} + \underbrace{A_0\,
 so the three effects add up to the total change in production. Percentage shares are undefined when the total change is zero. The decomposition describes accounting contributions and does not identify causal effects.
 ```
 
-```{asis, echo = has(params$group_comparison)}
+```{asis, echo = has(params$group_summary)}
 ### Group comparisons
 
-Growth rates are estimated separately for each group and for the combined annual series. Combined derived yield is total production divided by total area in the source units. Group intervals are individual model intervals and do not test differences between groups.
+Every analysis is run separately on the observations of each group. Where the combined series is calculated by the app, its yield is total production divided by total area. The comparison is descriptive and does not test differences between groups.
 ```
 
 ```{r results-heading, results='asis'}
-if (has_plot || any(vapply(params[c("growth", "trend", "mk", "instab", "decomp", "group_comparison")], has, logical(1))))
+if (has_plot || any(vapply(params[c("growth", "trend", "mk", "instab", "decomp", "group_summary")], has, logical(1))))
   cat("## Detailed results\n\n")
+```
+
+```{r group-results, results='asis'}
+# Grouped data: everything about one series together, then the decomposition.
+if (isTRUE(params$grouped)) {
+  by_series <- unlist(params$figure_series)
+  figure_names <- names(by_series)
+  for (s in unique(c(names(params$group_tables), by_series))) {
+    cat("### ", markdown_text(s), "\n\n", sep = "")
+    if (s %in% names(params$group_tables))
+      tbl(params$group_tables[[s]], paste0("Results by group: ", gsub("_", if (is_pdf) "\\_" else "_", s, fixed = TRUE)), "series", rows_per_page = 40)
+    show_figures(figure_names[by_series == s])
+  }
+  if (has(params$decomp)) {
+    cat("### Area-yield decomposition of production\n\n")
+    tbl(params$decomp, "Area-yield decomposition by group", "decomp", rows_per_page = 40)
+  }
+  show_figures(intersect("groups_decomp", names(params$extra_figures)))
+  if (any(vapply(params[c("growth", "trend", "mk", "instab")], has, logical(1)))) cat("## Detailed tables\n\n")
+}
 ```
 
 ```{r growth, results='asis'}
 if (has(params$growth)) {
   cat("### Growth and diagnostics\n\n")
   g <- params$growth
-  diagnostics <- intersect(c("Series", "Observations", "Start year", "End year",
+  diagnostics <- intersect(c("Group", "Series", "Observations", "Start year", "End year",
                              "Lag-1 residual r", "Lag pairs"), names(g))
-  tbl(g[setdiff(names(g), setdiff(diagnostics, "Series"))],
+  tbl(g[setdiff(names(g), setdiff(diagnostics, c("Group", "Series")))],
       "Table 1. Growth rates and CGR confidence intervals", "growth")
   tbl(g[diagnostics], "Growth model coverage and residual diagnostics", "diagnostics")
 }
@@ -260,29 +298,15 @@ tbl(params$instab, "Table 4. Instability (CV and Cuddy-Della Valle Index)", "ins
 ```
 
 ```{r decomp, results='asis'}
-if (has(params$decomp)) cat("### Production decomposition\n\n")
-tbl(params$decomp, "Table 5. Area-Yield decomposition of production change", "decomp")
-```
-
-```{r group-comparison, results='asis'}
-if (has(params$group_comparison)) {
-  cat("### Group comparison\n\n")
-  d <- params$group_comparison
-  estimates <- c("Group", "Series", "CGR (%/yr)", "CGR CI low", "CGR CI high",
-                 "CGR p", "CAGR (%/yr)", "AAGR (%/yr)")
-  tbl(d[estimates], "Table 6. Group and combined growth", "group")
-  tbl(d[setdiff(names(d), setdiff(estimates, c("Group", "Series")))],
-      "Group and combined coverage and residual diagnostics", "diagnostics")
-}
+if (has(params$decomp) && !isTRUE(params$grouped)) cat("### Production decomposition\n\n")
+if (!isTRUE(params$grouped)) tbl(params$decomp, "Table 5. Area-Yield decomposition of production change", "decomp")
 ```
 
 ```{r additional-figures, results='asis'}
-if (length(params$extra_figures)) {
+others <- setdiff(names(params$extra_figures), figures_placed)
+if (length(others)) {
   cat("## Additional figures\n\n")
-  for (key in names(params$extra_figures)) {
-    caption <- if (key == "exploration") "Selected exploratory chart" else unname(gre_ws_titles[key])
-    cat("![", markdown_text(caption), "](<", params$extra_figures[[key]], ">){width=90%}\n\n", sep = "")
-  }
+  show_figures(others)
 }
 ```
 

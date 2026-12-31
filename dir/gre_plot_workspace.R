@@ -559,15 +559,29 @@ gre_ws_build_diag <- function(r, o) {
 }
 
 gre_ws_build_group <- function(r, o) {
-  gre_ws_check(!is.null(r$group_comparison), "Choose a grouping column on the Data & Settings tab, tick Growth rates and run the analysis to see group plots.")
-  choices <- unique(r$group_comparison$Series)
+  gre_ws_check(!is.null(r$group_data), "Choose a group column on the Data & Settings tab and run the analysis to see group plots.")
+  choices <- unique(r$group_data$Series)
   series <- o$get("series", choices[1])
   if (!series %in% choices) series <- choices[1]
-  if (o$get("kind", "forest") == "paths") {
+  kind <- o$get("kind", "forest")
+  if (kind == "index") return(gre_ws_group_index(r, o, series))
+  if (kind == "trends") return(gre_ws_group_trends(r, o, series))
+  if (kind == "instab") return(gre_ws_group_instab(r, o, series))
+  if (kind == "decomp") return(gre_ws_group_decomp(r, o))
+  if (kind == "paths") {
     d <- r$group_data
     d <- d[d$Series == series & d$Scope == "Group", , drop = FALSE]
     gre_ws_check(any(is.finite(d$Value)), "No observations are available for this series.")
     d$Label <- gre_ws_factor(o, d$Group)
+    if (nlevels(d$Label) > 9L) {
+      # Too many lines to tell apart on one axis.
+      o$text <- min(o$text, 10)
+      p <- ggplot2::ggplot(d, ggplot2::aes(Year, Value)) +
+        ggplot2::geom_line(colour = o$accent, linewidth = o$line, linetype = o$linetype) +
+        ggplot2::facet_wrap(ggplot2::vars(Label), scales = "free_y", ncol = gre_panel_columns(nlevels(d$Label)))
+      return(gre_ws_finish(p, o, "Group time series", "Year", gre_ws_label(o, series, 60L),
+                           "Each panel has its own vertical scale.", value_axis = "y", year_x = TRUE, year_n = 3L))
+    }
     p <- ggplot2::ggplot(d, ggplot2::aes(Year, Value, colour = Label)) +
       ggplot2::geom_line(linewidth = o$line, linetype = o$linetype) + gre_ws_points(o) +
       ggplot2::scale_colour_manual(values = gre_ws_cols(o, nlevels(d$Label)))
@@ -575,8 +589,11 @@ gre_ws_build_group <- function(r, o) {
                          value_axis = "y", year_x = TRUE))
   }
   d <- r$group_comparison
+  gre_ws_check(!is.null(d), "Tick Growth rates on the Data & Settings tab and run the analysis to compare compound growth.")
   d <- d[d$Series == series & is.finite(d$`CGR (%/yr)`), , drop = FALSE]
   gre_ws_check(nrow(d) > 0, "No compound growth rate could be estimated for this series.")
+  # Fastest group at the top, with the combined series above the groups.
+  d <- d[order(d$Scope != "Combined", -d$`CGR (%/yr)`), , drop = FALSE]
   d$Label <- gre_ws_factor(o, d$Group, rev(as.character(d$Group)))
   ci <- d[is.finite(d$`CGR CI low`) & is.finite(d$`CGR CI high`), , drop = FALSE]
   p <- ggplot2::ggplot(d, ggplot2::aes(`CGR (%/yr)`, Label, colour = Scope)) +
@@ -587,6 +604,200 @@ gre_ws_build_group <- function(r, o) {
     ggplot2::scale_colour_manual(values = c(Combined = o$contrast, Group = o$accent))
   gre_ws_finish(p, o, paste("Compound growth by group:", gre_ws_label(o, series, 60L)), "CGR (% per year)", NULL,
     paste0("Bars: ", 100 * (1 - r$alpha), "% model confidence intervals where available."), value_axis = "x")
+}
+
+## Panels: columns, and height in inches of a figure 8 inches wide.
+gre_panel_columns <- function(n) if (n <= 2L) n else if (n <= 4L) 2L else if (n <= 12L) 3L else 4L
+gre_panel_height <- function(n) {
+  rows <- ceiling(n / gre_panel_columns(n))
+  min(10, 1.1 + rows * (if (n <= 4L) 3 else if (n <= 12L) 2.1 else 1.3))
+}
+## Groups for each page: up to 28 panels stay readable on one.
+gre_panel_pages <- function(groups, size = 28L) {
+  pages <- ceiling(length(groups) / size)
+  unname(split(groups, ceiling(seq_along(groups) * pages / length(groups))))
+}
+
+## Report figures that compare all the groups: each kind once per series, and the
+## decomposition once. Colours and sizes follow the matching workspace.
+gre_group_figures <- function(r, input, kinds) {
+  titles <- c(forest = "Compound growth by group", trends = "Observed values and fitted trend by group",
+              index = "Indexed growth by group", instab = "Instability by group", map = "Growth-instability map")
+  n <- length(r$groups)
+  figures <- list()
+  all_series <- unique(r$group_data$Series)
+  for (kind in kinds) for (s in if (kind == "decomp") "" else all_series) {
+    pages <- if (kind == "trends") gre_panel_pages(names(r$groups)) else list(names(r$groups))
+    if (kind == "trends" && !s %in% r$series) next
+    for (page in seq_along(pages)) local({
+      this <- kind
+      series <- s
+      shown <- if (length(pages) > 1L) gre_subset_groups(r, pages[[page]]) else r
+      draw <- function() {
+        o <- gre_ws_opts(input, if (this == "map") "map" else "group")
+        picked <- o$get
+        o$get <- function(field, default = NULL) switch(field, series = series, kind = this, picked(field, default))
+        # Titles typed for one chart would be wrong on the others.
+        o[c("title", "x", "y", "note")] <- ""
+        o$show_title <- FALSE
+        if (n > 12L) o$text <- min(o$text, 10)
+        if (this == "trends" && n > 12L) { o$text <- min(o$text, 9); o$point <- min(o$point, 1); o$line <- min(o$line, 0.6) }
+        if (this == "map") gre_ws_build_map(shown, o) else gre_ws_build_group(shown, o)
+      }
+      key <- if (this == "decomp") "groups_decomp" else
+        paste0("groups_", this, "_", match(series, all_series), if (length(pages) > 1L) letters[page])
+      panels <- length(pages[[page]])
+      figures[[key]] <<- list(draw = draw, series = if (nzchar(series)) series,
+        height = switch(this, trends = gre_panel_height(panels), index = if (n > 9L) gre_panel_height(n) else 5,
+                        map = if (n > 9L) 6.5 else 5, max(3.2, min(9, 1.2 + 0.125 * n))),
+        caption = if (this == "decomp") "Area-yield decomposition by group" else
+          paste0(titles[[this]], ": ", series, if (length(pages) > 1L) paste0(" (part ", page, ")")))
+    })
+  }
+  figures
+}
+
+## A figure of one group, repeated as small panels for every group.
+gre_group_panels <- function(r, key, draw, caption, series = r$series[1]) {
+  pages <- gre_panel_pages(names(r$groups))
+  if (key %in% c("change", "ita", "sen")) caption <- paste0(caption, ": ", if (series %in% r$series) series else r$series[1])
+  figures <- lapply(seq_along(pages), function(page) {
+    groups <- pages[[page]]
+    list(caption = paste0(caption, " (by group", if (length(pages) > 1L) paste0(", part ", page), ")"),
+         height = gre_panel_height(length(groups)),
+         draw = function() {
+      small <- length(groups) > 4L
+      plots <- lapply(groups, function(name) {
+        p <- tryCatch(draw(name), shiny.silent.error = function(e) NULL)
+        if (is.null(p)) return(NULL)
+        # The change year and its p-value are otherwise only in the long note.
+        found <- if (key == "change") {
+          d <- gre_ws_series_data(r$groups[[name]], if (series %in% r$series) series else r$series[1])
+          test <- gre_pettitt(d$y)
+          paste0("after ", d$Year[test$at], ", ", gre_p_text(test$p))
+        }
+        p <- p + ggplot2::labs(title = name, subtitle = found, caption = NULL, x = NULL, y = NULL)
+        if (small) p <- p + ggplot2::theme(text = ggplot2::element_text(size = 8),
+          axis.text = ggplot2::element_text(size = 6), plot.title = ggplot2::element_text(size = 8.5),
+          plot.subtitle = ggplot2::element_text(size = 7), plot.margin = ggplot2::margin(3, 5, 3, 3))
+        p
+      })
+      plots <- Filter(Negate(is.null), plots)
+      gre_ws_check(length(plots) > 0, "No group has enough data for this figure.")
+      if (small) plots <- lapply(plots, function(p) {
+        # Points and lines drawn for a full-size figure are too heavy in a panel.
+        p$layers <- lapply(p$layers, function(layer) {
+          thin <- ggplot2::ggproto(NULL, layer)
+          params <- layer$aes_params
+          if (is.numeric(params$size)) params$size <- params$size * 0.45
+          if (is.numeric(params$linewidth)) params$linewidth <- params$linewidth * 0.6
+          thin$aes_params <- params
+          thin
+        })
+        p
+      })
+      patchwork::wrap_plots(plots, ncol = gre_panel_columns(length(plots))) +
+        patchwork::plot_layout(guides = "collect") & ggplot2::theme(legend.position = "bottom")
+    })
+  })
+  setNames(figures, paste0(key, "_", seq_along(figures)))
+}
+
+## One panel per group: observations with that group's own best-fitting trend.
+gre_ws_group_trends <- function(r, o, series) {
+  d <- do.call(rbind, lapply(names(r$groups), function(name) {
+    fit <- r$groups[[name]]$trend_fits[[series]]
+    if (!is.null(fit)) data.frame(fit$fitted, Group = name, Model = tolower(fit$best))
+  }))
+  gre_ws_check(!is.null(d), "No fitted trend is available for this series. Tick Trend fitting on the Data & Settings tab and choose one of the series you selected there.")
+  panels <- unique(d[c("Group", "Model")])
+  title <- paste0(gre_ws_label(o, panels$Group), " (", panels$Model, ")")
+  d$Panel <- factor(match(d$Group, panels$Group), levels = seq_along(title), labels = make.unique(title))
+  p <- ggplot2::ggplot(d, ggplot2::aes(year)) +
+    ggplot2::geom_line(ggplot2::aes(y = fit), colour = o$accent, linewidth = o$line, linetype = o$linetype) +
+    gre_ws_points(o, ggplot2::aes(y = y), colour = o$dark) +
+    ggplot2::facet_wrap(ggplot2::vars(Panel), scales = "free_y", ncol = gre_panel_columns(nrow(panels)))
+  gre_ws_finish(p, o, "Observed values and fitted trend by group", "Year", gre_ws_label(o, series, 60L),
+    "Each panel has its own vertical scale. Line: the fit with the lowest AICc for that group, named in the panel title.",
+    value_axis = "y", year_x = TRUE, year_n = 3L)
+}
+
+## Every group on one scale: its value in the first shared year is 100.
+gre_ws_group_index <- function(r, o, series) {
+  d <- r$group_data[r$group_data$Series == series & is.finite(r$group_data$Value) & r$group_data$Value > 0, , drop = FALSE]
+  groups <- unique(as.character(d$Group))
+  shared <- Reduce(intersect, split(d$Year, as.character(d$Group)))
+  gre_ws_check(length(shared) > 0, "There is no year in which every group has a positive value for this series.")
+  base <- min(shared)
+  start <- d[d$Year == base, , drop = FALSE]
+  d$Index <- 100 * d$Value / start$Value[match(d$Group, start$Group)]
+  if (length(groups) > 9L) {
+    # Too many lines to tell apart: one panel each, with the other groups in grey.
+    d$Panel <- gre_ws_factor(o, d$Group, groups)
+    p <- ggplot2::ggplot(d, ggplot2::aes(Year, Index)) +
+      ggplot2::geom_line(data = d[c("Year", "Index", "Group")], ggplot2::aes(group = Group), colour = "#D3DADF", linewidth = 0.25) +
+      ggplot2::geom_hline(yintercept = 100, colour = "#8795a0", linetype = 2, linewidth = 0.3) +
+      ggplot2::geom_line(colour = o$accent, linewidth = o$line) +
+      ggplot2::facet_wrap(ggplot2::vars(Panel), ncol = gre_panel_columns(length(groups)))
+    o$text <- min(o$text, 10)
+    return(gre_ws_finish(p, o, paste("Indexed growth by group:", gre_ws_label(o, series, 60L)), "Year",
+      paste0("Index (", base, " = 100)"), "Coloured line: the group named above the panel. Grey lines: all the other groups.",
+      value_axis = "y", year_x = TRUE, year_n = 3L))
+  }
+  # The combined series is dark and drawn last, apart from the group colours.
+  groups <- c(setdiff(groups, r$combined), intersect(groups, r$combined))
+  d$Label <- gre_ws_factor(o, d$Group, groups)
+  colours <- gre_ws_cols(o, nlevels(d$Label))
+  if (r$combined %in% groups) colours[length(colours)] <- o$dark
+  p <- ggplot2::ggplot(d, ggplot2::aes(Year, Index, colour = Label)) +
+    ggplot2::geom_hline(yintercept = 100, colour = "#8795a0", linetype = 2, linewidth = 0.4) +
+    ggplot2::geom_line(linewidth = o$line, linetype = o$linetype) + gre_ws_points(o) +
+    ggplot2::scale_colour_manual(values = colours)
+  gre_ws_finish(p, o, paste("Indexed growth by group:", gre_ws_label(o, series, 60L)), "Year",
+    paste0("Index (", base, " = 100)"), "Each group starts at 100, so groups of different size can be compared.",
+    value_axis = "y", year_x = TRUE)
+}
+
+gre_ws_group_instab <- function(r, o, series) {
+  d <- do.call(rbind, lapply(names(r$groups), function(name) {
+    x <- r$groups[[name]]$instab
+    if (!is.null(x)) cbind(Group = name, x[x$Series == series, , drop = FALSE])
+  }))
+  gre_ws_check(!is.null(d), "Tick Instability on the Data & Settings tab and run the analysis to see this plot.")
+  d <- d[is.finite(d$`CV (%)`) & is.finite(d$`CDVI (%)`), , drop = FALSE]
+  gre_ws_check(nrow(d) > 0, "No instability estimate is available for this series.")
+  d$Label <- gre_ws_factor(o, d$Group, rev(as.character(d$Group)))
+  p <- ggplot2::ggplot(d, ggplot2::aes(y = Label)) +
+    ggplot2::geom_segment(ggplot2::aes(x = `CV (%)`, xend = `CDVI (%)`, yend = Label), colour = "#888888", linewidth = o$line) +
+    ggplot2::geom_point(ggplot2::aes(x = `CV (%)`), shape = 21, colour = o$contrast, fill = "white", size = o$point) +
+    ggplot2::geom_point(ggplot2::aes(x = `CDVI (%)`), shape = 18, colour = o$accent, size = o$point)
+  gre_ws_finish(p, o, paste("Instability by group:", gre_ws_label(o, series, 60L)), "Variability (%)", NULL,
+    "Open circles: CV. Diamonds: Cuddy-Della Valle Index (CDVI), which adjusts for the linear trend.", value_axis = "x")
+}
+
+gre_ws_group_decomp <- function(r, o) {
+  d <- do.call(rbind, lapply(names(r$groups), function(name) {
+    x <- r$groups[[name]]$decomp
+    if (!is.null(x)) cbind(Group = name, x[c("Effect", "Contribution")])
+  }))
+  gre_ws_check(!is.null(d), "Tick Area-Yield decomposition on the Data & Settings tab and run the analysis. The file needs numeric Area and Production columns.")
+  # With many groups the combined bar would flatten all the others.
+  dropped <- length(unique(d$Group)) > 9L && r$combined %in% d$Group
+  if (dropped) d <- d[d$Group != r$combined, , drop = FALSE]
+  total <- d[d$Effect == "Total change", , drop = FALSE]
+  d <- d[d$Effect != "Total change", , drop = FALSE]
+  levels <- rev(unique(as.character(d$Group)))
+  d$Label <- gre_ws_factor(o, d$Group, levels)
+  total$Label <- gre_ws_factor(o, total$Group, levels)
+  d$Effect <- factor(d$Effect, levels = unique(d$Effect))
+  p <- ggplot2::ggplot(d, ggplot2::aes(Contribution, Label)) +
+    ggplot2::geom_col(ggplot2::aes(fill = Effect), width = 0.6, position = ggplot2::position_stack(reverse = TRUE)) +
+    ggplot2::geom_vline(xintercept = 0, colour = o$dark, linewidth = 0.35) +
+    ggplot2::geom_point(data = total, shape = 18, size = o$point * 1.3, colour = o$dark) +
+    ggplot2::scale_fill_manual(values = gre_ws_cols(o, 3L))
+  gre_ws_finish(p, o, "Area-yield decomposition by group", "Change in production units", NULL,
+    paste0("Bars: area, yield and interaction effects between the first and last year. Diamond: total change.",
+           if (dropped) paste0(" ", r$combined, " is left out so that the groups stay readable.")), value_axis = "x")
 }
 
 gre_ws_build_decomp <- function(r, o) {
@@ -823,6 +1034,10 @@ gre_ws_build_sen <- function(r, o) {
 ## by a failed plot would break every later interactive chart in this R process.
 gre_ws_plotly <- function(p, height = NULL) {
   grDevices::graphics.off()
+  # Interactive charts have no subtitle, so the group name joins the title.
+  labels <- p$labels
+  if (!is.null(labels$subtitle))
+    p <- p + ggplot2::labs(title = paste(c(labels$title, labels$subtitle), collapse = " \u2014 "), subtitle = NULL)
   plotly::ggplotly(p, height = height)
 }
 
@@ -897,5 +1112,6 @@ gre_ws_server <- function(key, build, originals, input, output, session, dl = sh
       if (!is.null(input[[id("kind")]])) paste0("_", input[[id("kind")]]), "_", Sys.Date(), ".",
       input[[id("format")]] %||% dv$format),
     content = function(file) gre_ws_write(figure(), file, gre_ws_dimensions(input, key)))
-  figure
+  # The settings go along, so the report can draw the same figure for other groups.
+  structure(figure, opts = opts)
 }

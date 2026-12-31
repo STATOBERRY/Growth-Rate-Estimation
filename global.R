@@ -112,6 +112,7 @@ source("dir/gre_plot_workspace.R", local = TRUE)
 source("dir/gre_help.R", local = TRUE)
 source("dir/gre_ui.R", local = TRUE)
 source("dir/gre_server.R", local = TRUE)
+source("dir/gre_groups.R", local = TRUE)
 
 # invoice / usage tab now comes from greyskull (aliased in core_aliases.R)
 # Reused unchanged from RM-ANOVA: "Arrange Data" CSV creator + "Datasets" tab.
